@@ -59,8 +59,8 @@ class CameraCapture:
         self._capture = capture
         self._config = config
 
-    def read_frame_rgb(self) -> np.ndarray:
-        """Read a single frame from the camera and convert BGR to RGB once."""
+    def read_frame_bgr(self) -> np.ndarray:
+        """Read a single raw BGR frame from the camera."""
         if not self.is_opened() or self._capture is None:
             raise FrameReadError("Camera is not opened.")
 
@@ -68,8 +68,7 @@ class CameraCapture:
         if not ok or frame_bgr is None:
             raise FrameReadError("Failed to read frame from camera.")
 
-        # Convert BGR -> RGB once here so downstream UI and virtual cam share RGB.
-        return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        return frame_bgr
 
     def release(self) -> None:
         """Release the underlying camera resource."""

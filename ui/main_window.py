@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
 )
 
 from core.capture import CameraCapture, CameraConfig
+from core.pipeline import FilterPipeline, FilterTiming
 from ui.capture_worker import CaptureWorker
+from ui.controls_panel import ControlsPanel
 from ui.preview_widget import PreviewWidget
 
 RESOLUTIONS: tuple[tuple[str, tuple[int, int]], ...] = (
@@ -27,16 +29,21 @@ FPS_OPTIONS: tuple[int, ...] = (15, 30, 60)
 
 
 class MainWindow(QMainWindow):
-    """Top-level window hosting camera controls and live preview."""
+    """Top-level window hosting camera controls, filter panel, and live preview."""
 
-    def __init__(self, capture: CameraCapture) -> None:
+    def __init__(
+        self,
+        capture: CameraCapture,
+        pipeline: FilterPipeline,
+    ) -> None:
         super().__init__()
         self._capture = capture
-        self._worker = CaptureWorker(capture=self._capture)
+        self._pipeline = pipeline
+        self._worker = CaptureWorker(capture=self._capture, pipeline=self._pipeline)
         self._is_populating_controls = False
 
         self.setWindowTitle("WebcamPro")
-        self.resize(1024, 640)
+        self.resize(1280, 720)
 
         self._camera_combo = QComboBox()
         self._resolution_combo = QComboBox()
@@ -44,6 +51,7 @@ class MainWindow(QMainWindow):
         self._refresh_button = QPushButton("Atualizar")
         self._fps_label = QLabel("FPS: --")
         self._preview = PreviewWidget()
+        self._controls_panel = ControlsPanel(filters=self._pipeline.filters)
 
         self._build_layout()
         self._populate_static_selectors()
@@ -56,23 +64,27 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _build_layout(self) -> None:
-        """Assemble the top control bar and central preview area."""
-        controls_layout = QHBoxLayout()
-        controls_layout.addWidget(QLabel("Câmera:"))
-        controls_layout.addWidget(self._camera_combo)
-        controls_layout.addWidget(self._refresh_button)
-        controls_layout.addSpacing(12)
-        controls_layout.addWidget(QLabel("Resolução:"))
-        controls_layout.addWidget(self._resolution_combo)
-        controls_layout.addSpacing(12)
-        controls_layout.addWidget(QLabel("FPS:"))
-        controls_layout.addWidget(self._fps_combo)
-        controls_layout.addStretch()
-        controls_layout.addWidget(self._fps_label)
+        """Assemble the top control bar, central preview, and right filter panel."""
+        top_bar = QHBoxLayout()
+        top_bar.addWidget(QLabel("Câmera:"))
+        top_bar.addWidget(self._camera_combo)
+        top_bar.addWidget(self._refresh_button)
+        top_bar.addSpacing(12)
+        top_bar.addWidget(QLabel("Resolução:"))
+        top_bar.addWidget(self._resolution_combo)
+        top_bar.addSpacing(12)
+        top_bar.addWidget(QLabel("FPS:"))
+        top_bar.addWidget(self._fps_combo)
+        top_bar.addStretch()
+        top_bar.addWidget(self._fps_label)
+
+        content_layout = QHBoxLayout()
+        content_layout.addWidget(self._preview, stretch=1)
+        content_layout.addWidget(self._controls_panel)
 
         root_layout = QVBoxLayout()
-        root_layout.addLayout(controls_layout)
-        root_layout.addWidget(self._preview, stretch=1)
+        root_layout.addLayout(top_bar)
+        root_layout.addLayout(content_layout, stretch=1)
 
         container = QWidget()
         container.setLayout(root_layout)
@@ -94,14 +106,22 @@ class MainWindow(QMainWindow):
             self._is_populating_controls = False
 
     def _connect_signals(self) -> None:
-        """Wire UI controls and background capture worker signals."""
+        """Wire camera controls, filter panel, and background capture signals."""
         self._camera_combo.currentIndexChanged.connect(self._restart_stream)
         self._resolution_combo.currentIndexChanged.connect(self._restart_stream)
         self._fps_combo.currentIndexChanged.connect(self._restart_stream)
         self._refresh_button.clicked.connect(self._refresh_cameras)
 
+        self._controls_panel.filter_toggled.connect(self._pipeline.set_filter_enabled)
+        self._controls_panel.parameter_changed.connect(
+            self._pipeline.set_filter_parameter
+        )
+        self._controls_panel.compare_pressed_changed.connect(
+            self._pipeline.set_bypass
+        )
+
         self._worker.frame_ready.connect(self._on_frame_ready)
-        self._worker.fps_updated.connect(self._on_fps_updated)
+        self._worker.metrics_updated.connect(self._on_metrics_updated)
         self._worker.error_occurred.connect(self._on_capture_error)
 
     def _refresh_cameras(self) -> None:
@@ -154,13 +174,19 @@ class MainWindow(QMainWindow):
         finally:
             self._worker.mark_frame_consumed()
 
-    def _on_fps_updated(self, fps: float) -> None:
-        """Update the live FPS readout."""
+    def _on_metrics_updated(
+        self,
+        fps: float,
+        timings: tuple[FilterTiming, ...],
+        total_ms: float,
+    ) -> None:
+        """Update FPS readout, per-filter timings, and status bar."""
         self._fps_label.setText(f"FPS: {fps:.1f}" if fps > 0 else "FPS: --")
+        self._controls_panel.update_timings(timings, total_ms)
         if fps > 0 and self._capture.config is not None:
             cfg = self._capture.config
             self.statusBar().showMessage(
-                f"Câmera {cfg.device_index} ativa — {cfg.width}x{cfg.height} @ {fps:.1f} fps"
+                f"Câmera {cfg.device_index} ativa — {cfg.width}x{cfg.height} @ {fps:.1f} fps | Pipeline: {total_ms:.1f} ms"
             )
 
     def _on_capture_error(self, message: str) -> None:

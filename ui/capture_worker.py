@@ -1,4 +1,4 @@
-"""QThread capture worker orchestrating core.capture off the UI thread."""
+"""QThread capture and processing worker orchestrating core modules off the UI thread."""
 
 from __future__ import annotations
 
@@ -10,21 +10,27 @@ from PySide6.QtCore import QThread, Signal
 
 from core.capture import CameraCapture, CameraConfig
 from core.exceptions import WebcamProError
+from core.pipeline import FilterPipeline, FilterTiming
 
 FPS_SAMPLE_INTERVAL_SEC = 0.5
 MAX_CONSECUTIVE_READ_ERRORS = 15
 
 
 class CaptureWorker(QThread):
-    """Background Qt thread that reads camera frames and emits RGB arrays."""
+    """Background Qt thread that reads camera frames, runs filters, and emits RGB arrays."""
 
     frame_ready = Signal(np.ndarray)
-    fps_updated = Signal(float)
+    metrics_updated = Signal(float, object, float)
     error_occurred = Signal(str)
 
-    def __init__(self, capture: CameraCapture) -> None:
+    def __init__(
+        self,
+        capture: CameraCapture,
+        pipeline: FilterPipeline,
+    ) -> None:
         super().__init__()
         self._capture = capture
+        self._pipeline = pipeline
         self._config = CameraConfig()
         self._running = False
         self._state_lock = threading.Lock()
@@ -51,7 +57,7 @@ class CaptureWorker(QThread):
             self._ui_busy = False
 
     def run(self) -> None:
-        """Open the camera and stream frames while dropping stale ones if UI lags."""
+        """Open the camera and stream processed frames while dropping stale ones."""
         try:
             self._capture.open(self._config)
         except WebcamProError as exc:
@@ -62,17 +68,19 @@ class CaptureWorker(QThread):
             self._capture_loop()
         finally:
             self._capture.release()
-            self.fps_updated.emit(0.0)
+            self.metrics_updated.emit(0.0, (), 0.0)
 
     def _capture_loop(self) -> None:
-        """Read frames continuously, emitting only when the UI is ready."""
+        """Read BGR frames, apply pipeline, and emit when UI is ready."""
         frame_count = 0
         consecutive_errors = 0
-        last_fps_time = time.perf_counter()
+        last_metrics_time = time.perf_counter()
+        latest_timings: tuple[FilterTiming, ...] = ()
+        latest_total_ms = 0.0
 
         while self._running:
             try:
-                frame_rgb = self._capture.read_frame_rgb()
+                frame_bgr = self._capture.read_frame_bgr()
                 consecutive_errors = 0
             except WebcamProError as exc:
                 consecutive_errors += 1
@@ -81,30 +89,42 @@ class CaptureWorker(QThread):
                     break
                 continue
 
-            self._emit_if_ui_ready(frame_rgb)
+            if not self._try_claim_ui_slot():
+                # Skip processing stale frames when UI has not rendered the previous one.
+                continue
+
+            result = self._pipeline.process(frame_bgr)
+            latest_timings = result.timings
+            latest_total_ms = result.total_ms
+            self.frame_ready.emit(result.frame_rgb)
+
             frame_count += 1
-            frame_count, last_fps_time = self._maybe_emit_fps(
-                frame_count, last_fps_time
+            frame_count, last_metrics_time = self._maybe_emit_metrics(
+                frame_count,
+                last_metrics_time,
+                latest_timings,
+                latest_total_ms,
             )
 
-    def _emit_if_ui_ready(self, frame_rgb: np.ndarray) -> None:
-        """Drop the frame when the UI is still rendering to avoid queue buildup."""
+    def _try_claim_ui_slot(self) -> bool:
+        """Atomically claim the UI render slot, returning False if UI is still busy."""
         with self._state_lock:
             if self._ui_busy:
-                return
+                return False
             self._ui_busy = True
+            return True
 
-        self.frame_ready.emit(frame_rgb)
-
-    def _maybe_emit_fps(
+    def _maybe_emit_metrics(
         self,
         frame_count: int,
-        last_fps_time: float,
+        last_metrics_time: float,
+        timings: tuple[FilterTiming, ...],
+        total_ms: float,
     ) -> tuple[int, float]:
-        """Emit measured capture FPS once per sampling interval."""
+        """Emit measured FPS and per-filter durations once per sampling interval."""
         now = time.perf_counter()
-        elapsed = now - last_fps_time
+        elapsed = now - last_metrics_time
         if elapsed >= FPS_SAMPLE_INTERVAL_SEC:
-            self.fps_updated.emit(frame_count / elapsed)
+            self.metrics_updated.emit(frame_count / elapsed, timings, total_ms)
             return 0, now
-        return frame_count, last_fps_time
+        return frame_count, last_metrics_time
