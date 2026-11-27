@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.background import BackgroundConfig
 from core.crop import CropConfig
 from core.exceptions import InvalidPresetError, PresetNotFoundError
 
@@ -16,11 +17,12 @@ INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 @dataclass(frozen=True)
 class Preset:
-    """Immutable preset containing filter parameters and crop/output configuration."""
+    """Immutable preset containing filter, crop/output, and background configuration."""
 
     name: str
     filters: dict[str, dict[str, Any]]
     crop: CropConfig
+    background: BackgroundConfig = field(default_factory=BackgroundConfig)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize preset to a JSON-compatible dictionary."""
@@ -28,6 +30,7 @@ class Preset:
             "name": self.name,
             "filters": self.filters,
             "crop": self.crop.to_dict(),
+            "background": self.background.to_dict(),
         }
 
     @classmethod
@@ -59,7 +62,16 @@ class Preset:
         except (TypeError, ValueError) as exc:
             raise InvalidPresetError(f"Parâmetros de recorte inválidos: {exc}") from exc
 
-        return cls(name=raw_name, filters=filters_clean, crop=crop)
+        raw_background = data.get("background", {})
+        if not isinstance(raw_background, dict):
+            raise InvalidPresetError("O campo 'background' do preset é inválido.")
+
+        try:
+            background = BackgroundConfig.from_dict(raw_background)
+        except (TypeError, ValueError) as exc:
+            raise InvalidPresetError(f"Parâmetros de fundo inválidos: {exc}") from exc
+
+        return cls(name=raw_name, filters=filters_clean, crop=crop, background=background)
 
 
 def _build_default_presets() -> tuple[Preset, ...]:
@@ -144,7 +156,12 @@ class PresetRepository:
     def save(self, preset: Preset) -> None:
         """Persist a preset to disk as UTF-8 JSON."""
         clean_name = self._validate_name(preset.name)
-        normalized = Preset(name=clean_name, filters=preset.filters, crop=preset.crop)
+        normalized = Preset(
+            name=clean_name,
+            filters=preset.filters,
+            crop=preset.crop,
+            background=preset.background,
+        )
         path = self._preset_path(clean_name)
         self._write_file(path, normalized)
 
@@ -160,7 +177,12 @@ class PresetRepository:
             raise InvalidPresetError(f"Já existe um preset chamado '{clean_new}'.")
 
         existing = self._read_file(old_path)
-        renamed = Preset(name=clean_new, filters=existing.filters, crop=existing.crop)
+        renamed = Preset(
+            name=clean_new,
+            filters=existing.filters,
+            crop=existing.crop,
+            background=existing.background,
+        )
         self._write_file(new_path, renamed)
         if new_path.resolve() != old_path.resolve():
             old_path.unlink()

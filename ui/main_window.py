@@ -20,9 +20,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.background import BackgroundConfig, BackgroundProcessor
 from core.capture import CameraCapture, CameraConfig
 from core.crop import CropConfig, FrameCropper
 from core.exceptions import (
+    BackgroundImageError,
     InvalidPresetError,
     PresetNotFoundError,
     VirtualCamDriverError,
@@ -50,6 +52,7 @@ class MainWindow(QMainWindow):
         capture: CameraCapture,
         pipeline: FilterPipeline,
         cropper: FrameCropper,
+        background: BackgroundProcessor,
         virtual_cam: VirtualCameraOutput,
         preset_repo: PresetRepository,
     ) -> None:
@@ -57,6 +60,7 @@ class MainWindow(QMainWindow):
         self._capture = capture
         self._pipeline = pipeline
         self._cropper = cropper
+        self._background = background
         self._virtual_cam = virtual_cam
         self._preset_repo = preset_repo
         self._settings = QSettings("WebcamPro", "WebcamPro")
@@ -64,6 +68,7 @@ class MainWindow(QMainWindow):
             capture=self._capture,
             pipeline=self._pipeline,
             cropper=self._cropper,
+            background=self._background,
             virtual_cam=self._virtual_cam,
         )
         self._is_populating_controls = False
@@ -75,6 +80,7 @@ class MainWindow(QMainWindow):
         self._resolution_combo = QComboBox()
         self._fps_combo = QComboBox()
         self._refresh_button = QPushButton("Atualizar")
+        self._driver_settings_button = QPushButton("Config. Câmera")
         self._vcam_button = QPushButton("Iniciar Câmera Virtual")
         self._vcam_status_label = QLabel("● Câmera Virtual: Parada")
         self._fps_label = QLabel("FPS: --")
@@ -82,6 +88,7 @@ class MainWindow(QMainWindow):
         self._controls_panel = ControlsPanel(
             filters=self._pipeline.filters,
             initial_crop=self._cropper.config,
+            initial_background=self._background.config,
         )
 
         self._build_layout()
@@ -92,9 +99,11 @@ class MainWindow(QMainWindow):
         self._refresh_cameras()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Persist user preferences, stop worker, and release virtual camera."""
+        """Persist user preferences, stop worker, and release vision/virtual camera resources."""
         self._save_preferences()
-        self._worker.stop_capture()
+        self._worker.stop_capture(force_on_timeout=True)
+        self._cropper.close()
+        self._background.close()
         self._virtual_cam.stop()
         super().closeEvent(event)
 
@@ -104,6 +113,7 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(QLabel("Câmera:"))
         top_bar.addWidget(self._camera_combo)
         top_bar.addWidget(self._refresh_button)
+        top_bar.addWidget(self._driver_settings_button)
         top_bar.addSpacing(10)
         top_bar.addWidget(QLabel("Captura:"))
         top_bar.addWidget(self._resolution_combo)
@@ -149,16 +159,21 @@ class MainWindow(QMainWindow):
         self._resolution_combo.currentIndexChanged.connect(self._restart_stream)
         self._fps_combo.currentIndexChanged.connect(self._restart_stream)
         self._refresh_button.clicked.connect(self._refresh_cameras)
+        self._driver_settings_button.clicked.connect(self._open_camera_driver_settings)
         self._vcam_button.clicked.connect(self._toggle_virtual_camera)
 
         self._controls_panel.filter_toggled.connect(self._pipeline.set_filter_enabled)
         self._controls_panel.parameter_changed.connect(
             self._pipeline.set_filter_parameter
         )
-        self._controls_panel.compare_pressed_changed.connect(
-            self._pipeline.set_bypass
-        )
+        self._controls_panel.compare_pressed_changed.connect(self._on_compare_changed)
         self._controls_panel.crop_config_changed.connect(self._on_crop_config_changed)
+        self._controls_panel.background_config_changed.connect(
+            self._on_background_config_changed
+        )
+        self._controls_panel.background_image_browse_requested.connect(
+            self._browse_background_image
+        )
 
         self._controls_panel.preset_selected.connect(self._apply_preset_by_name)
         self._controls_panel.preset_save_requested.connect(self._save_current_preset)
@@ -172,6 +187,7 @@ class MainWindow(QMainWindow):
         self._worker.metrics_updated.connect(self._on_metrics_updated)
         self._worker.error_occurred.connect(self._on_capture_error)
         self._worker.virtual_cam_error.connect(self._on_virtual_cam_error)
+        self._worker.processing_warning.connect(self._on_processing_warning)
 
     def _restore_window_size(self) -> None:
         """Restore the last saved window size from QSettings."""
@@ -211,16 +227,34 @@ class MainWindow(QMainWindow):
 
         self._pipeline.apply_dict(preset.filters)
         self._cropper.set_config(preset.crop)
-        self._controls_panel.sync_from_state(self._pipeline.filters, preset.crop)
+        applied_bg = preset.background
+        try:
+            self._background.set_config(applied_bg)
+        except BackgroundImageError as exc:
+            applied_bg = BackgroundConfig(
+                mode="none",
+                blur_strength=preset.background.blur_strength,
+                image_path="",
+                edge_softness=preset.background.edge_softness,
+            )
+            self._background.set_config(applied_bg)
+            self.statusBar().showMessage(f"Aviso do preset: {exc}")
+
+        self._controls_panel.sync_from_state(
+            self._pipeline.filters,
+            preset.crop,
+            applied_bg,
+        )
         self._settings.setValue("last_preset_name", preset.name)
         self.statusBar().showMessage(f"Preset '{preset.name}' carregado.")
 
     def _capture_current_preset(self, name: str) -> Preset:
-        """Snapshot the active pipeline and cropper state into a Preset object."""
+        """Snapshot the active pipeline, cropper, and background state into a Preset object."""
         return Preset(
             name=name,
             filters=self._pipeline.to_dict(),
             crop=self._cropper.config,
+            background=self._background.config,
         )
 
     def _save_current_preset(self) -> None:
@@ -387,9 +421,38 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Erro câmera virtual: {message}")
         QMessageBox.warning(self, "Erro na Câmera Virtual", message)
 
+    def _on_compare_changed(self, bypass: bool) -> None:
+        """Bypass both filters and virtual background while holding the compare button."""
+        self._pipeline.set_bypass(bypass)
+        self._background.set_bypass(bypass)
+
     def _on_crop_config_changed(self, config: CropConfig) -> None:
         """Update the thread-safe cropper configuration."""
         self._cropper.set_config(config)
+
+    def _on_background_config_changed(self, config: BackgroundConfig) -> None:
+        """Update the thread-safe background processor configuration."""
+        try:
+            self._background.set_config(config)
+        except BackgroundImageError as exc:
+            QMessageBox.warning(self, "Imagem de Fundo Inválida", str(exc))
+            self._controls_panel.sync_background_config(self._background.config)
+
+    def _browse_background_image(self) -> None:
+        """Open a file dialog for the user to choose a virtual background image."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Imagem de Fundo",
+            "",
+            "Imagens (*.png *.jpg *.jpeg *.bmp *.webp)",
+        )
+        if file_path:
+            self._controls_panel.set_background_image_path(file_path)
+
+    def _on_processing_warning(self, message: str) -> None:
+        """Show a non-fatal warning when an AI vision model fails to initialize."""
+        self.statusBar().showMessage(f"Aviso de processamento: {message}")
+        QMessageBox.warning(self, "Recurso Indisponível", message)
 
     def _refresh_cameras(self) -> None:
         """Detect available cameras and restore the last selected camera if present."""
@@ -446,20 +509,38 @@ class MainWindow(QMainWindow):
         finally:
             self._worker.mark_frame_consumed()
 
+    def _open_camera_driver_settings(self) -> None:
+        """Open the native OS webcam driver settings dialog (focus, exposure, sharpness)."""
+        opened = self._capture.open_driver_settings()
+        if not opened:
+            QMessageBox.information(
+                self,
+                "Configurações da Câmera",
+                "O driver desta câmera não expõe painel de configurações nativo ou a câmera não está ativa.",
+            )
+
     def _on_metrics_updated(
         self,
         fps: float,
         timings: tuple[FilterTiming, ...],
         total_ms: float,
+        background_ms: float,
     ) -> None:
-        """Update FPS readout, per-filter timings, and status bar."""
+        """Update FPS readout, per-filter timings, background timing, and status bar."""
         self._fps_label.setText(f"FPS: {fps:.1f}" if fps > 0 else "FPS: --")
-        self._controls_panel.update_timings(timings, total_ms)
+        self._controls_panel.update_timings(timings, total_ms, background_ms)
         if fps > 0 and self._capture.config is not None:
             cfg = self._capture.config
+            actual_w, actual_h = self._capture.actual_size
+            cap_label = (
+                f"{actual_w}x{actual_h}"
+                if actual_w > 0 and actual_h > 0
+                else f"{cfg.width}x{cfg.height}"
+            )
             out_w, out_h = self._cropper.get_output_size()
+            bg_suffix = f" | Fundo: {background_ms:.1f} ms" if background_ms > 0 else ""
             self.statusBar().showMessage(
-                f"Câmera {cfg.device_index} ({cfg.width}x{cfg.height}) → Saída {out_w}x{out_h} @ {fps:.1f} fps | Filtros: {total_ms:.1f} ms"
+                f"Câmera {cfg.device_index} (Real: {cap_label}) → Saída {out_w}x{out_h} @ {fps:.1f} fps | Filtros: {total_ms:.1f} ms{bg_suffix}"
             )
 
     def _on_capture_error(self, message: str) -> None:

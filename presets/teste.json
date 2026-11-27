@@ -1,0 +1,51 @@
+{
+  "name": "teste",
+  "filters": {
+    "denoise": {
+      "enabled": false,
+      "strength": 25.0
+    },
+    "brightness_contrast": {
+      "enabled": true,
+      "brightness": -9.0,
+      "contrast": 1.08
+    },
+    "white_balance": {
+      "enabled": false,
+      "temperature": 0.0,
+      "tint": -27.0
+    },
+    "saturation": {
+      "enabled": true,
+      "saturation": 1.05
+    },
+    "clahe": {
+      "enabled": false,
+      "clip_limit": 2.0,
+      "tile_size": 8
+    },
+    "sharpen": {
+      "enabled": true,
+      "amount": 0.45,
+      "radius": 1.0,
+      "clarity": 0.25
+    }
+  },
+  "crop": {
+    "aspect_mode": "4:3",
+    "custom_width_ratio": 16.0,
+    "custom_height_ratio": 9.0,
+    "zoom": 1.0,
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    "output_quality": "720p",
+    "face_tracking_enabled": true,
+    "face_tracking_smoothing": 0.85
+  },
+  "background": {
+    "mode": "none",
+    "blur_strength": 25,
+    "image_path": "",
+    "edge_softness": 0.5
+  }
+}

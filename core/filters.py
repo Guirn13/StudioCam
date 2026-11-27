@@ -366,11 +366,12 @@ class ClaheFilter(Filter):
 
 
 class SharpenFilter(Filter):
-    """Unsharp mask sharpening for crisp webcam details."""
+    """Luminance-only unsharp mask + local clarity for crisp details without color noise."""
 
     _SPECS: tuple[FilterParameterSpec, ...] = (
         FilterParameterSpec("amount", "Intensidade", 0.0, 2.5, 0.1, 0.8),
         FilterParameterSpec("radius", "Raio", 0.5, 3.0, 0.25, 1.0),
+        FilterParameterSpec("clarity", "Clareza (Micro-contraste)", 0.0, 1.5, 0.05, 0.25),
     )
 
     def __init__(
@@ -378,22 +379,43 @@ class SharpenFilter(Filter):
         enabled: bool = False,
         amount: float = 0.8,
         radius: float = 1.0,
+        clarity: float = 0.25,
     ) -> None:
-        super().__init__(name="sharpen", display_name="Nitidez (Unsharp Mask)", enabled=enabled)
+        super().__init__(name="sharpen", display_name="Nitidez & Clareza", enabled=enabled)
         self.amount: float = _clamp(amount, 0.0, 2.5)
         self.radius: float = _clamp(radius, 0.5, 3.0)
+        self.clarity: float = _clamp(clarity, 0.0, 1.5)
 
     def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
-        if self.amount <= 0.0:
+        if self.amount <= 0.0 and self.clarity <= 0.0:
             return frame_bgr
-        blurred = cv2.GaussianBlur(frame_bgr, (0, 0), sigmaX=self.radius)
-        return cv2.addWeighted(
-            frame_bgr,
-            1.0 + self.amount,
-            blurred,
-            -self.amount,
-            0.0,
-        )
+
+        # Sharpening only the Y luminance channel avoids chromatic halos and color noise.
+        ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
+        y_channel = ycrcb[:, :, 0]
+
+        if self.clarity > 0.0:
+            broad_blur = cv2.GaussianBlur(y_channel, (0, 0), sigmaX=6.0)
+            y_channel = cv2.addWeighted(
+                y_channel,
+                1.0 + (self.clarity * 0.45),
+                broad_blur,
+                -(self.clarity * 0.45),
+                0.0,
+            )
+
+        if self.amount > 0.0:
+            fine_blur = cv2.GaussianBlur(y_channel, (0, 0), sigmaX=self.radius)
+            y_channel = cv2.addWeighted(
+                y_channel,
+                1.0 + self.amount,
+                fine_blur,
+                -self.amount,
+                0.0,
+            )
+
+        ycrcb[:, :, 0] = y_channel
+        return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
     def parameter_specs(self) -> tuple[FilterParameterSpec, ...]:
         return self._SPECS
@@ -403,6 +425,8 @@ class SharpenFilter(Filter):
             return self.amount
         if key == "radius":
             return self.radius
+        if key == "clarity":
+            return self.clarity
         raise KeyError(f"Unknown parameter '{key}' for {self.name}")
 
     def set_parameter(self, key: str, value: float) -> None:
@@ -412,6 +436,9 @@ class SharpenFilter(Filter):
         if key == "radius":
             self.radius = _clamp(value, 0.5, 3.0)
             return
+        if key == "clarity":
+            self.clarity = _clamp(value, 0.0, 1.5)
+            return
         raise KeyError(f"Unknown parameter '{key}' for {self.name}")
 
     def to_dict(self) -> dict[str, Any]:
@@ -419,9 +446,11 @@ class SharpenFilter(Filter):
             "enabled": self.enabled,
             "amount": self.amount,
             "radius": self.radius,
+            "clarity": self.clarity,
         }
 
     def from_dict(self, data: dict[str, Any]) -> None:
         self.enabled = bool(data.get("enabled", False))
         self.amount = _clamp(float(data.get("amount", 0.8)), 0.0, 2.5)
         self.radius = _clamp(float(data.get("radius", 1.0)), 0.5, 3.0)
+        self.clarity = _clamp(float(data.get("clarity", 0.25)), 0.0, 1.5)

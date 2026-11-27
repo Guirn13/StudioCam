@@ -31,3 +31,11 @@ class InvalidPresetError(WebcamProError):
 
 class PresetNotFoundError(WebcamProError):
     """Raised when a requested preset does not exist in the repository."""
+
+
+class ModelLoadError(WebcamProError):
+    """Raised when an AI vision model file cannot be found or initialized."""
+
+
+class BackgroundImageError(WebcamProError):
+    """Raised when a user-selected virtual background image cannot be loaded."""

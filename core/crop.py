@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
+
+if TYPE_CHECKING:
+    from core.face_tracker import FaceTracker
 
 ASPECT_PRESETS: dict[str, tuple[float, float]] = {
     "16:9": (16.0, 9.0),
@@ -33,6 +36,8 @@ class CropConfig:
     offset_x: float = 0.0
     offset_y: float = 0.0
     output_quality: str = "720p"
+    face_tracking_enabled: bool = False
+    face_tracking_smoothing: float = 0.85
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize crop configuration for preset storage."""
@@ -44,6 +49,8 @@ class CropConfig:
             "offset_x": self.offset_x,
             "offset_y": self.offset_y,
             "output_quality": self.output_quality,
+            "face_tracking_enabled": self.face_tracking_enabled,
+            "face_tracking_smoothing": self.face_tracking_smoothing,
         }
 
     @classmethod
@@ -65,6 +72,10 @@ class CropConfig:
             offset_x=_clamp(float(data.get("offset_x", 0.0)), -1.0, 1.0),
             offset_y=_clamp(float(data.get("offset_y", 0.0)), -1.0, 1.0),
             output_quality=output_quality,
+            face_tracking_enabled=bool(data.get("face_tracking_enabled", False)),
+            face_tracking_smoothing=_clamp(
+                float(data.get("face_tracking_smoothing", 0.85)), 0.0, 0.95
+            ),
         )
 
 
@@ -145,8 +156,13 @@ def compute_crop_rect(
 class FrameCropper:
     """Thread-safe cropper and high-quality resizer operating on BGR frames."""
 
-    def __init__(self, config: CropConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: CropConfig | None = None,
+        face_tracker: FaceTracker | None = None,
+    ) -> None:
         self._config: CropConfig = config or CropConfig()
+        self._face_tracker = face_tracker
         self._lock = threading.Lock()
 
     @property
@@ -158,17 +174,37 @@ class FrameCropper:
     def set_config(self, config: CropConfig) -> None:
         """Thread-safely replace the active CropConfig."""
         with self._lock:
+            tracking_toggled_off = (
+                self._config.face_tracking_enabled and not config.face_tracking_enabled
+            )
             self._config = config
+        if tracking_toggled_off and self._face_tracker is not None:
+            self._face_tracker.reset()
 
     def get_output_size(self) -> tuple[int, int]:
         """Return the current output (width, height) in pixels."""
         return compute_output_size(self.config)
+
+    def close(self) -> None:
+        """Release optional face tracking resources."""
+        if self._face_tracker is not None:
+            self._face_tracker.close()
 
     def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Crop the BGR frame according to active settings and resize to output resolution."""
         config = self.config
         frame_h, frame_w = frame_bgr.shape[:2]
         rect = compute_crop_rect(frame_w, frame_h, config)
+
+        if config.face_tracking_enabled and self._face_tracker is not None:
+            offset_x, offset_y = self._face_tracker.compute_offsets(
+                frame_bgr=frame_bgr,
+                crop_width=rect.width,
+                crop_height=rect.height,
+                smoothing=config.face_tracking_smoothing,
+            )
+            effective_config = replace(config, offset_x=offset_x, offset_y=offset_y)
+            rect = compute_crop_rect(frame_w, frame_h, effective_config)
 
         # Slicing creates a zero-copy NumPy view before resizing.
         cropped = frame_bgr[rect.y : rect.y + rect.height, rect.x : rect.x + rect.width]

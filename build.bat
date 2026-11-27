@@ -18,7 +18,7 @@ if exist dist\WebcamPro-Windows.zip del /q dist\WebcamPro-Windows.zip
 if exist dist\WebcamPro-Setup.exe del /q dist\WebcamPro-Setup.exe
 if exist WebcamPro.spec del /q WebcamPro.spec
 
-echo [2/4] Empacotando com PyInstaller (--onedir --noconsole)...
+echo [2/4] Empacotando com PyInstaller (--onedir --noconsole + MediaPipe)...
 "%PYTHON_EXE%" -m PyInstaller ^
     --noconsole ^
     --onedir ^
@@ -26,7 +26,9 @@ echo [2/4] Empacotando com PyInstaller (--onedir --noconsole)...
     --noconfirm ^
     --name WebcamPro ^
     --add-data "presets;presets" ^
+    --add-data "models;models" ^
     --collect-all pyvirtualcam ^
+    --collect-all mediapipe ^
     --exclude-module PySide6.QtWebEngineCore ^
     --exclude-module PySide6.QtWebEngineWidgets ^
     --exclude-module PySide6.QtWebEngineQuick ^
@@ -39,9 +41,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [3/4] Copiando presets e LEIA-ME.txt para dist\WebcamPro...
+echo [3/4] Copiando presets, modelos e LEIA-ME.txt para dist\WebcamPro...
 if not exist "dist\WebcamPro\presets" mkdir "dist\WebcamPro\presets"
+if not exist "dist\WebcamPro\models" mkdir "dist\WebcamPro\models"
 copy /Y "presets\*.json" "dist\WebcamPro\presets\" >nul
+copy /Y "models\*.tflite" "dist\WebcamPro\models\" >nul
 copy /Y "LEIA-ME.txt" "dist\WebcamPro\LEIA-ME.txt" >nul
 
 echo [4/4] Gerando pacote portatil dist\WebcamPro-Windows.zip...

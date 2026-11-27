@@ -50,6 +50,7 @@ class PreviewWidget(QWidget):
         """Paint the dark canvas, exact scaled output frame, and crop output border."""
         super().paintEvent(event)
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.fillRect(self.rect(), QColor("#141414"))
 
         if self._current_pixmap is None:
@@ -62,11 +63,11 @@ class PreviewWidget(QWidget):
             return
 
         target_rect = self._compute_target_rect(self._current_pixmap.size())
-        # FastTransformation keeps interactive window resizing smooth at 30+ fps.
+        # SmoothTransformation avoids nearest-neighbor pixelation when scaling preview frames.
         scaled = self._current_pixmap.scaled(
             target_rect.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.FastTransformation,
+            Qt.TransformationMode.SmoothTransformation,
         )
         painter.drawPixmap(target_rect.topLeft(), scaled)
         self._draw_output_frame_border(painter, target_rect)
