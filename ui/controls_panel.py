@@ -1,12 +1,15 @@
-"""Side panel with filter controls, per-stage timings, and crop/output framing controls."""
+"""Side panel with presets, filter controls, per-stage timings, and crop/output controls."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -33,13 +36,28 @@ ASPECT_OPTIONS: tuple[tuple[str, str], ...] = (
 OUTPUT_QUALITIES: tuple[str, ...] = ("720p", "1080p")
 
 
+@dataclass
+class _SliderBinding:
+    spec: FilterParameterSpec
+    slider: QSlider
+    value_label: QLabel
+
+
 class ControlsPanel(QWidget):
-    """Presents filter sliders, timings, and crop/output resolution controls."""
+    """Presents preset management, filter sliders, timings, and crop/output controls."""
 
     filter_toggled = Signal(str, bool)
     parameter_changed = Signal(str, str, float)
     compare_pressed_changed = Signal(bool)
     crop_config_changed = Signal(object)
+
+    preset_selected = Signal(str)
+    preset_save_requested = Signal()
+    preset_new_requested = Signal()
+    preset_rename_requested = Signal()
+    preset_delete_requested = Signal()
+    preset_import_requested = Signal()
+    preset_export_requested = Signal()
 
     def __init__(
         self,
@@ -48,6 +66,12 @@ class ControlsPanel(QWidget):
     ) -> None:
         super().__init__()
         self._timing_labels: dict[str, QLabel] = {}
+        self._filter_toggles: dict[str, QCheckBox] = {}
+        self._filter_sliders: dict[tuple[str, str], _SliderBinding] = {}
+        self._is_syncing_filters = False
+
+        self._preset_combo = QComboBox()
+        self._is_populating_presets = False
         self._total_time_label = QLabel("Pipeline total: 0.0 ms")
         self._compare_button = QPushButton("Segurar: Ver Original")
 
@@ -64,9 +88,53 @@ class ControlsPanel(QWidget):
         self._offset_y_label = QLabel("0%")
         self._is_updating_crop_ui = False
 
-        self.setMinimumWidth(310)
-        self.setMaximumWidth(370)
+        self.setMinimumWidth(315)
+        self.setMaximumWidth(380)
         self._build_ui(filters, initial_crop)
+
+    @property
+    def current_preset_name(self) -> str:
+        """Return the currently selected preset name in the combo box."""
+        return self._preset_combo.currentText().strip()
+
+    def set_preset_list(self, names: list[str], selected: str = "") -> None:
+        """Populate the preset dropdown without firing selection signals."""
+        self._is_populating_presets = True
+        try:
+            self._preset_combo.clear()
+            for name in names:
+                self._preset_combo.addItem(name)
+            if selected:
+                idx = self._preset_combo.findText(selected)
+                if idx >= 0:
+                    self._preset_combo.setCurrentIndex(idx)
+        finally:
+            self._is_populating_presets = False
+
+    def sync_from_state(
+        self,
+        filters: tuple[Filter, ...],
+        crop: CropConfig,
+    ) -> None:
+        """Synchronize all filter and crop widgets with loaded domain state."""
+        self._is_syncing_filters = True
+        try:
+            for flt in filters:
+                toggle = self._filter_toggles.get(flt.name)
+                if toggle is not None:
+                    toggle.setChecked(flt.enabled)
+                for spec in flt.parameter_specs():
+                    binding = self._filter_sliders.get((flt.name, spec.key))
+                    if binding is None:
+                        continue
+                    value = flt.get_parameter(spec.key)
+                    tick = int(round((value - spec.min_value) / spec.step))
+                    binding.slider.setValue(tick)
+                    binding.value_label.setText(self._format_value(value, spec))
+        finally:
+            self._is_syncing_filters = False
+
+        self._apply_crop_to_controls(crop)
 
     def update_timings(
         self,
@@ -86,7 +154,7 @@ class ControlsPanel(QWidget):
         filters: tuple[Filter, ...],
         initial_crop: CropConfig,
     ) -> None:
-        """Assemble compare button, timing summary, and Filters / Crop tabs."""
+        """Assemble presets group, compare button, timing readout, and tabs."""
         self._compare_button.pressed.connect(
             lambda: self.compare_pressed_changed.emit(True)
         )
@@ -100,9 +168,48 @@ class ControlsPanel(QWidget):
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(4, 0, 0, 0)
+        root_layout.addWidget(self._create_presets_group())
         root_layout.addWidget(self._compare_button)
         root_layout.addWidget(self._total_time_label)
         root_layout.addWidget(tabs, stretch=1)
+
+    def _create_presets_group(self) -> QGroupBox:
+        """Create preset selector dropdown and CRUD + import/export buttons."""
+        group = QGroupBox("Presets")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(6)
+
+        self._preset_combo.currentTextChanged.connect(self._on_preset_combo_changed)
+        layout.addWidget(self._preset_combo)
+
+        btn_save = QPushButton("Salvar")
+        btn_new = QPushButton("Novo")
+        btn_rename = QPushButton("Renomear")
+        btn_delete = QPushButton("Excluir")
+        btn_import = QPushButton("Importar")
+        btn_export = QPushButton("Exportar")
+
+        btn_save.clicked.connect(self.preset_save_requested.emit)
+        btn_new.clicked.connect(self.preset_new_requested.emit)
+        btn_rename.clicked.connect(self.preset_rename_requested.emit)
+        btn_delete.clicked.connect(self.preset_delete_requested.emit)
+        btn_import.clicked.connect(self.preset_import_requested.emit)
+        btn_export.clicked.connect(self.preset_export_requested.emit)
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        grid.addWidget(btn_save, 0, 0)
+        grid.addWidget(btn_new, 0, 1)
+        grid.addWidget(btn_rename, 0, 2)
+        grid.addWidget(btn_delete, 1, 0)
+        grid.addWidget(btn_import, 1, 1)
+        grid.addWidget(btn_export, 1, 2)
+        layout.addLayout(grid)
+        return group
+
+    def _on_preset_combo_changed(self, name: str) -> None:
+        if not self._is_populating_presets and name.strip():
+            self.preset_selected.emit(name.strip())
 
     def _build_filters_tab(self, filters: tuple[Filter, ...]) -> QScrollArea:
         """Create the scrollable filter cards tab."""
@@ -283,8 +390,9 @@ class ControlsPanel(QWidget):
         toggle = QCheckBox(flt.display_name)
         toggle.setChecked(flt.enabled)
         toggle.toggled.connect(
-            lambda checked, name=flt.name: self.filter_toggled.emit(name, checked)
+            lambda checked, name=flt.name: self._on_filter_toggled(name, checked)
         )
+        self._filter_toggles[flt.name] = toggle
 
         timing_label = QLabel("off")
         timing_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -333,10 +441,19 @@ class ControlsPanel(QWidget):
                 fn, sp, tick, lbl
             )
         )
+        self._filter_sliders[(filter_name, spec.key)] = _SliderBinding(
+            spec=spec,
+            slider=slider,
+            value_label=value_label,
+        )
 
         row_layout.addLayout(top_row)
         row_layout.addWidget(slider)
         return row_layout
+
+    def _on_filter_toggled(self, filter_name: str, enabled: bool) -> None:
+        if not self._is_syncing_filters:
+            self.filter_toggled.emit(filter_name, enabled)
 
     def _on_slider_moved(
         self,
@@ -348,7 +465,8 @@ class ControlsPanel(QWidget):
         """Convert integer slider tick back to domain float and emit parameter_changed."""
         value = spec.min_value + (tick * spec.step)
         value_label.setText(self._format_value(value, spec))
-        self.parameter_changed.emit(filter_name, spec.key, value)
+        if not self._is_syncing_filters:
+            self.parameter_changed.emit(filter_name, spec.key, value)
 
     @staticmethod
     def _format_value(value: float, spec: FilterParameterSpec) -> str:

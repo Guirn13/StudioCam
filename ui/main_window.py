@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
+from PySide6.QtCore import QSettings, QSize
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -17,9 +22,14 @@ from PySide6.QtWidgets import (
 
 from core.capture import CameraCapture, CameraConfig
 from core.crop import CropConfig, FrameCropper
-from core.exceptions import VirtualCamDriverError
+from core.exceptions import (
+    InvalidPresetError,
+    PresetNotFoundError,
+    VirtualCamDriverError,
+)
 from core.output import VirtualCameraConfig, VirtualCameraOutput
 from core.pipeline import FilterPipeline, FilterTiming
+from core.presets_repo import Preset, PresetRepository
 from ui.capture_worker import CaptureWorker
 from ui.controls_panel import ControlsPanel
 from ui.preview_widget import PreviewWidget
@@ -33,7 +43,7 @@ FPS_OPTIONS: tuple[int, ...] = (15, 30, 60)
 
 
 class MainWindow(QMainWindow):
-    """Top-level window hosting camera controls, virtual cam output, filter/crop panel, and preview."""
+    """Top-level window hosting camera controls, virtual cam, presets, and preview."""
 
     def __init__(
         self,
@@ -41,12 +51,15 @@ class MainWindow(QMainWindow):
         pipeline: FilterPipeline,
         cropper: FrameCropper,
         virtual_cam: VirtualCameraOutput,
+        preset_repo: PresetRepository,
     ) -> None:
         super().__init__()
         self._capture = capture
         self._pipeline = pipeline
         self._cropper = cropper
         self._virtual_cam = virtual_cam
+        self._preset_repo = preset_repo
+        self._settings = QSettings("WebcamPro", "WebcamPro")
         self._worker = CaptureWorker(
             capture=self._capture,
             pipeline=self._pipeline,
@@ -56,7 +69,7 @@ class MainWindow(QMainWindow):
         self._is_populating_controls = False
 
         self.setWindowTitle("WebcamPro")
-        self.resize(1280, 720)
+        self._restore_window_size()
 
         self._camera_combo = QComboBox()
         self._resolution_combo = QComboBox()
@@ -75,10 +88,12 @@ class MainWindow(QMainWindow):
         self._populate_static_selectors()
         self._update_virtual_cam_ui(active=False)
         self._connect_signals()
+        self._load_initial_presets()
         self._refresh_cameras()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Stop the background worker and release virtual camera before exiting."""
+        """Persist user preferences, stop worker, and release virtual camera."""
+        self._save_preferences()
         self._worker.stop_capture()
         self._virtual_cam.stop()
         super().closeEvent(event)
@@ -129,7 +144,7 @@ class MainWindow(QMainWindow):
             self._is_populating_controls = False
 
     def _connect_signals(self) -> None:
-        """Wire camera controls, virtual camera toggle, filter/crop panel, and worker signals."""
+        """Wire camera, virtual cam, presets, filters, crop, and worker signals."""
         self._camera_combo.currentIndexChanged.connect(self._restart_stream)
         self._resolution_combo.currentIndexChanged.connect(self._restart_stream)
         self._fps_combo.currentIndexChanged.connect(self._restart_stream)
@@ -145,10 +160,179 @@ class MainWindow(QMainWindow):
         )
         self._controls_panel.crop_config_changed.connect(self._on_crop_config_changed)
 
+        self._controls_panel.preset_selected.connect(self._apply_preset_by_name)
+        self._controls_panel.preset_save_requested.connect(self._save_current_preset)
+        self._controls_panel.preset_new_requested.connect(self._create_new_preset)
+        self._controls_panel.preset_rename_requested.connect(self._rename_current_preset)
+        self._controls_panel.preset_delete_requested.connect(self._delete_current_preset)
+        self._controls_panel.preset_import_requested.connect(self._import_preset)
+        self._controls_panel.preset_export_requested.connect(self._export_current_preset)
+
         self._worker.frame_ready.connect(self._on_frame_ready)
         self._worker.metrics_updated.connect(self._on_metrics_updated)
         self._worker.error_occurred.connect(self._on_capture_error)
         self._worker.virtual_cam_error.connect(self._on_virtual_cam_error)
+
+    def _restore_window_size(self) -> None:
+        """Restore the last saved window size from QSettings."""
+        saved_size = self._settings.value("window_size")
+        if isinstance(saved_size, QSize) and saved_size.isValid():
+            self.resize(saved_size)
+        else:
+            self.resize(1280, 720)
+
+    def _save_preferences(self) -> None:
+        """Save window size, last selected camera index, and last preset name."""
+        self._settings.setValue("window_size", self.size())
+        camera_data = self._camera_combo.currentData()
+        if camera_data is not None:
+            self._settings.setValue("last_camera_index", int(camera_data))
+        preset_name = self._controls_panel.current_preset_name
+        if preset_name:
+            self._settings.setValue("last_preset_name", preset_name)
+
+    def _load_initial_presets(self) -> None:
+        """Populate preset dropdown and restore the last used preset."""
+        names = self._preset_repo.list_presets()
+        if not names:
+            return
+        last_preset = str(self._settings.value("last_preset_name", "") or "")
+        selected = last_preset if last_preset in names else names[0]
+        self._controls_panel.set_preset_list(names, selected=selected)
+        self._apply_preset_by_name(selected)
+
+    def _apply_preset_by_name(self, name: str) -> None:
+        """Load a preset from the repository and apply it to pipeline, cropper, and UI."""
+        try:
+            preset = self._preset_repo.load(name)
+        except (PresetNotFoundError, InvalidPresetError) as exc:
+            QMessageBox.warning(self, "Erro ao Carregar Preset", str(exc))
+            return
+
+        self._pipeline.apply_dict(preset.filters)
+        self._cropper.set_config(preset.crop)
+        self._controls_panel.sync_from_state(self._pipeline.filters, preset.crop)
+        self._settings.setValue("last_preset_name", preset.name)
+        self.statusBar().showMessage(f"Preset '{preset.name}' carregado.")
+
+    def _capture_current_preset(self, name: str) -> Preset:
+        """Snapshot the active pipeline and cropper state into a Preset object."""
+        return Preset(
+            name=name,
+            filters=self._pipeline.to_dict(),
+            crop=self._cropper.config,
+        )
+
+    def _save_current_preset(self) -> None:
+        """Overwrite the selected preset with the current settings."""
+        name = self._controls_panel.current_preset_name
+        if not name:
+            self._create_new_preset()
+            return
+        try:
+            self._preset_repo.save(self._capture_current_preset(name))
+        except InvalidPresetError as exc:
+            QMessageBox.warning(self, "Erro ao Salvar Preset", str(exc))
+            return
+        self.statusBar().showMessage(f"Preset '{name}' salvo.")
+
+    def _create_new_preset(self) -> None:
+        """Prompt for a preset name and save the current settings as a new preset."""
+        name, ok = QInputDialog.getText(self, "Novo Preset", "Nome do preset:")
+        if not ok or not name.strip():
+            return
+        clean_name = name.strip()
+        try:
+            self._preset_repo.save(self._capture_current_preset(clean_name))
+        except InvalidPresetError as exc:
+            QMessageBox.warning(self, "Nome Inválido", str(exc))
+            return
+        self._controls_panel.set_preset_list(
+            self._preset_repo.list_presets(), selected=clean_name
+        )
+        self.statusBar().showMessage(f"Preset '{clean_name}' criado.")
+
+    def _rename_current_preset(self) -> None:
+        """Prompt for a new name and rename the selected preset."""
+        old_name = self._controls_panel.current_preset_name
+        if not old_name:
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "Renomear Preset", "Novo nome:", text=old_name
+        )
+        if not ok or not new_name.strip() or new_name.strip() == old_name:
+            return
+        try:
+            renamed = self._preset_repo.rename(old_name, new_name.strip())
+        except (PresetNotFoundError, InvalidPresetError) as exc:
+            QMessageBox.warning(self, "Erro ao Renomear", str(exc))
+            return
+        self._controls_panel.set_preset_list(
+            self._preset_repo.list_presets(), selected=renamed.name
+        )
+        self.statusBar().showMessage(f"Preset renomeado para '{renamed.name}'.")
+
+    def _delete_current_preset(self) -> None:
+        """Confirm and delete the currently selected preset."""
+        name = self._controls_panel.current_preset_name
+        if not name:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Excluir Preset",
+            f"Tem certeza que deseja excluir o preset '{name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._preset_repo.delete(name)
+        except (PresetNotFoundError, InvalidPresetError) as exc:
+            QMessageBox.warning(self, "Erro ao Excluir", str(exc))
+            return
+
+        remaining = self._preset_repo.list_presets()
+        next_selected = remaining[0] if remaining else ""
+        self._controls_panel.set_preset_list(remaining, selected=next_selected)
+        if next_selected:
+            self._apply_preset_by_name(next_selected)
+        self.statusBar().showMessage(f"Preset '{name}' excluído.")
+
+    def _import_preset(self) -> None:
+        """Import a preset JSON file chosen by the user into the repository."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Importar Preset", "", "Arquivos JSON (*.json)"
+        )
+        if not file_path:
+            return
+        try:
+            imported = self._preset_repo.import_preset(Path(file_path))
+        except (PresetNotFoundError, InvalidPresetError) as exc:
+            QMessageBox.warning(self, "Erro ao Importar Preset", str(exc))
+            return
+
+        self._controls_panel.set_preset_list(
+            self._preset_repo.list_presets(), selected=imported.name
+        )
+        self._apply_preset_by_name(imported.name)
+        self.statusBar().showMessage(f"Preset '{imported.name}' importado.")
+
+    def _export_current_preset(self) -> None:
+        """Export the currently selected preset to a user-selected JSON path."""
+        name = self._controls_panel.current_preset_name
+        if not name:
+            return
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar Preset", f"{name}.json", "Arquivos JSON (*.json)"
+        )
+        if not file_path:
+            return
+        try:
+            self._preset_repo.export_preset(name, Path(file_path))
+        except (PresetNotFoundError, InvalidPresetError) as exc:
+            QMessageBox.warning(self, "Erro ao Exportar Preset", str(exc))
+            return
+        self.statusBar().showMessage(f"Preset '{name}' exportado.")
 
     def _toggle_virtual_camera(self) -> None:
         """Start or stop the pyvirtualcam output stream."""
@@ -208,15 +392,20 @@ class MainWindow(QMainWindow):
         self._cropper.set_config(config)
 
     def _refresh_cameras(self) -> None:
-        """Detect available cameras and start streaming from the first one."""
+        """Detect available cameras and restore the last selected camera if present."""
         self._worker.stop_capture()
         devices = self._capture.list_available_cameras()
+        saved_camera = self._settings.value("last_camera_index")
 
         self._is_populating_controls = True
         try:
             self._camera_combo.clear()
             for device in devices:
                 self._camera_combo.addItem(device.name, userData=device.index)
+            if saved_camera is not None:
+                idx = self._camera_combo.findData(int(saved_camera))
+                if idx >= 0:
+                    self._camera_combo.setCurrentIndex(idx)
         finally:
             self._is_populating_controls = False
 

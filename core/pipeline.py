@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
@@ -87,6 +88,18 @@ class FilterPipeline:
         """Thread-safely update a numeric parameter on a filter."""
         with self._lock:
             self._get_filter(filter_name).set_parameter(key, value)
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        """Serialize all registered filters in a thread-safe snapshot."""
+        with self._lock:
+            return {flt.name: flt.to_dict() for flt in self._filters}
+
+    def apply_dict(self, filters_data: dict[str, dict[str, Any]]) -> None:
+        """Restore filter states from a preset dictionary (missing filters reset to defaults)."""
+        with self._lock:
+            for flt in self._filters:
+                raw = filters_data.get(flt.name, {})
+                flt.from_dict(raw if isinstance(raw, dict) else {})
 
     def process_bgr(self, frame_bgr: np.ndarray) -> PipelineResult:
         """Run enabled filters in BGR space and return the processed BGR frame with timings."""

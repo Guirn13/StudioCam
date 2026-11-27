@@ -23,3 +23,11 @@ class VirtualCamDriverError(WebcamProError):
 
 class VirtualCamSendError(WebcamProError):
     """Raised when sending a frame to an active virtual camera fails."""
+
+
+class InvalidPresetError(WebcamProError):
+    """Raised when a preset JSON file is malformed or contains invalid values."""
+
+
+class PresetNotFoundError(WebcamProError):
+    """Raised when a requested preset does not exist in the repository."""

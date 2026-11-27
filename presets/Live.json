@@ -1,0 +1,42 @@
+{
+  "name": "Live",
+  "filters": {
+    "denoise": {
+      "enabled": true,
+      "strength": 25.0
+    },
+    "brightness_contrast": {
+      "enabled": true,
+      "brightness": 4.0,
+      "contrast": 1.15
+    },
+    "white_balance": {
+      "enabled": true,
+      "temperature": 4.0,
+      "tint": 0.0
+    },
+    "saturation": {
+      "enabled": true,
+      "saturation": 1.2
+    },
+    "clahe": {
+      "enabled": true,
+      "clip_limit": 1.8,
+      "tile_size": 8
+    },
+    "sharpen": {
+      "enabled": true,
+      "amount": 0.85,
+      "radius": 1.0
+    }
+  },
+  "crop": {
+    "aspect_mode": "16:9",
+    "custom_width_ratio": 16.0,
+    "custom_height_ratio": 9.0,
+    "zoom": 1.0,
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    "output_quality": "1080p"
+  }
+}
