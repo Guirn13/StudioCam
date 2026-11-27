@@ -1,13 +1,13 @@
 WebcamPro - Guia Rápido
 =======================
 
-Obrigado por instalar o WebcamPro!
-
 Como usar:
-1. Abra o WebcamPro pelo atalho na Área de Trabalho ou Menu Iniciar.
-2. Selecione sua webcam, resolução e FPS na barra superior.
-3. Ajuste os filtros (brilho, cor, CLAHE, nitidez, redução de ruído) e o recorte (16:9, 1:1, 9:16, etc.) no painel lateral.
-4. Escolha ou crie seus próprios presets (Reunião, Live, Pouca luz).
+1. Se baixou o ZIP, extraia toda a pasta antes de abrir (não execute de dentro do ZIP).
+2. Abra o arquivo WebcamPro.exe.
+   - Se o Windows mostrar o aviso do SmartScreen, clique em "Mais informações" -> "Executar assim mesmo".
+3. Selecione sua webcam, resolução e FPS na barra superior.
+4. Ajuste os filtros (brilho, cor, CLAHE, nitidez, redução de ruído) e o recorte (16:9, 1:1, 9:16, etc.) no painel lateral.
+5. Escolha ou crie seus próprios presets (Reunião, Live, Pouca luz).
 
 IMPORTANTE — Câmera Virtual (Zoom, Meet, Discord, Streamlabs):
 Para enviar a imagem tratada do WebcamPro para outros programas,

@@ -2,7 +2,7 @@
 setlocal
 
 echo ============================================
-echo  WebcamPro - Build Windows (.exe + Setup)
+echo  WebcamPro - Build Windows (.exe + ZIP)
 echo ============================================
 
 set "PYTHON_EXE=.venv\Scripts\python.exe"
@@ -14,6 +14,7 @@ if not exist "%PYTHON_EXE%" (
 echo [1/4] Limpando builds anteriores...
 if exist build rmdir /s /q build
 if exist dist\WebcamPro rmdir /s /q dist\WebcamPro
+if exist dist\WebcamPro-Windows.zip del /q dist\WebcamPro-Windows.zip
 if exist dist\WebcamPro-Setup.exe del /q dist\WebcamPro-Setup.exe
 if exist WebcamPro.spec del /q WebcamPro.spec
 
@@ -38,26 +39,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [3/4] Copiando presets padrao para dist\WebcamPro\presets...
+echo [3/4] Copiando presets e LEIA-ME.txt para dist\WebcamPro...
 if not exist "dist\WebcamPro\presets" mkdir "dist\WebcamPro\presets"
 copy /Y "presets\*.json" "dist\WebcamPro\presets\" >nul
+copy /Y "LEIA-ME.txt" "dist\WebcamPro\LEIA-ME.txt" >nul
 
-echo [4/4] Gerando instalador unico com Inno Setup (se disponivel)...
-set "ISCC_EXE="
-if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
-if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" set "ISCC_EXE=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-
-if defined ISCC_EXE (
-    "%ISCC_EXE%" installer.iss
-    if errorlevel 1 (
-        echo [ERRO] Falha ao compilar installer.iss.
-        exit /b 1
-    )
-    echo.
-    echo [OK] Build e instalador concluidos com sucesso!
-    echo Instalador unico: dist\WebcamPro-Setup.exe
-) else (
-    echo [AVISO] Inno Setup 6 nao encontrado; pulando geracao do instalador.
-    echo [OK] Executavel gerado em: dist\WebcamPro\WebcamPro.exe
+echo [4/4] Gerando pacote portatil dist\WebcamPro-Windows.zip...
+"%PYTHON_EXE%" -c "import zipfile; from pathlib import Path; src = Path('dist/WebcamPro'); dst = Path('dist/WebcamPro-Windows.zip'); z = zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED, compresslevel=6); [z.write(p, Path('WebcamPro') / p.relative_to(src)) for p in src.rglob('*') if p.is_file()]; z.close()"
+if errorlevel 1 (
+    echo [ERRO] Falha ao gerar WebcamPro-Windows.zip.
+    exit /b 1
 )
+
+echo.
+echo [OK] Build concluido com sucesso!
+echo Executavel local: dist\WebcamPro\WebcamPro.exe
+echo Pacote para enviar: dist\WebcamPro-Windows.zip
 endlocal
