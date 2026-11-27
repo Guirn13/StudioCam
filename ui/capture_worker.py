@@ -10,7 +10,8 @@ from PySide6.QtCore import QThread, Signal
 
 from core.capture import CameraCapture, CameraConfig
 from core.crop import FrameCropper
-from core.exceptions import WebcamProError
+from core.exceptions import VirtualCamDriverError, VirtualCamSendError, WebcamProError
+from core.output import VirtualCameraOutput
 from core.pipeline import FilterPipeline, FilterTiming, convert_bgr_to_rgb
 
 FPS_SAMPLE_INTERVAL_SEC = 0.5
@@ -18,22 +19,25 @@ MAX_CONSECUTIVE_READ_ERRORS = 15
 
 
 class CaptureWorker(QThread):
-    """Background Qt thread that reads frames, runs filters + crop, and emits RGB arrays."""
+    """Background Qt thread that reads frames, runs filters + crop, sends to virtual cam, and emits RGB."""
 
     frame_ready = Signal(np.ndarray)
     metrics_updated = Signal(float, object, float)
     error_occurred = Signal(str)
+    virtual_cam_error = Signal(str)
 
     def __init__(
         self,
         capture: CameraCapture,
         pipeline: FilterPipeline,
         cropper: FrameCropper,
+        virtual_cam: VirtualCameraOutput,
     ) -> None:
         super().__init__()
         self._capture = capture
         self._pipeline = pipeline
         self._cropper = cropper
+        self._virtual_cam = virtual_cam
         self._config = CameraConfig()
         self._running = False
         self._state_lock = threading.Lock()
@@ -74,7 +78,7 @@ class CaptureWorker(QThread):
             self.metrics_updated.emit(0.0, (), 0.0)
 
     def _capture_loop(self) -> None:
-        """Read BGR frames, run filter pipeline + crop, convert BGR -> RGB once, and emit."""
+        """Read BGR frames, apply filters + crop, convert BGR -> RGB once, send to virtual cam, and emit."""
         frame_count = 0
         consecutive_errors = 0
         last_metrics_time = time.perf_counter()
@@ -92,19 +96,25 @@ class CaptureWorker(QThread):
                     break
                 continue
 
-            if not self._try_claim_ui_slot():
-                # Skip processing stale frames when UI has not rendered the previous one.
+            ui_slot_claimed = self._try_claim_ui_slot()
+            vcam_active = self._virtual_cam.is_active
+            if not ui_slot_claimed and not vcam_active:
+                # Skip processing stale frames when neither preview nor virtual cam needs them.
                 continue
 
             result = self._pipeline.process_bgr(frame_bgr)
             cropped_bgr = self._cropper.apply(result.frame_bgr)
-            # Single BGR -> RGB conversion at the end of all OpenCV processing.
+            # Single BGR -> RGB conversion shared by both virtual camera and Qt preview.
             frame_rgb = convert_bgr_to_rgb(cropped_bgr)
+
+            if vcam_active:
+                self._send_to_virtual_cam(frame_rgb)
+
+            if ui_slot_claimed:
+                self.frame_ready.emit(frame_rgb)
 
             latest_timings = result.timings
             latest_total_ms = result.total_ms
-            self.frame_ready.emit(frame_rgb)
-
             frame_count += 1
             frame_count, last_metrics_time = self._maybe_emit_metrics(
                 frame_count,
@@ -112,6 +122,13 @@ class CaptureWorker(QThread):
                 latest_timings,
                 latest_total_ms,
             )
+
+    def _send_to_virtual_cam(self, frame_rgb: np.ndarray) -> None:
+        """Forward the final RGB frame to the virtual camera, notifying UI on failure."""
+        try:
+            self._virtual_cam.send_frame_rgb(frame_rgb)
+        except (VirtualCamDriverError, VirtualCamSendError) as exc:
+            self.virtual_cam_error.emit(str(exc))
 
     def _try_claim_ui_slot(self) -> bool:
         """Atomically claim the UI render slot, returning False if UI is still busy."""

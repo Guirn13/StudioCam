@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
 
 from core.capture import CameraCapture, CameraConfig
 from core.crop import CropConfig, FrameCropper
+from core.exceptions import VirtualCamDriverError
+from core.output import VirtualCameraConfig, VirtualCameraOutput
 from core.pipeline import FilterPipeline, FilterTiming
 from ui.capture_worker import CaptureWorker
 from ui.controls_panel import ControlsPanel
@@ -30,22 +33,25 @@ FPS_OPTIONS: tuple[int, ...] = (15, 30, 60)
 
 
 class MainWindow(QMainWindow):
-    """Top-level window hosting camera controls, filter/crop panel, and live preview."""
+    """Top-level window hosting camera controls, virtual cam output, filter/crop panel, and preview."""
 
     def __init__(
         self,
         capture: CameraCapture,
         pipeline: FilterPipeline,
         cropper: FrameCropper,
+        virtual_cam: VirtualCameraOutput,
     ) -> None:
         super().__init__()
         self._capture = capture
         self._pipeline = pipeline
         self._cropper = cropper
+        self._virtual_cam = virtual_cam
         self._worker = CaptureWorker(
             capture=self._capture,
             pipeline=self._pipeline,
             cropper=self._cropper,
+            virtual_cam=self._virtual_cam,
         )
         self._is_populating_controls = False
 
@@ -56,6 +62,8 @@ class MainWindow(QMainWindow):
         self._resolution_combo = QComboBox()
         self._fps_combo = QComboBox()
         self._refresh_button = QPushButton("Atualizar")
+        self._vcam_button = QPushButton("Iniciar Câmera Virtual")
+        self._vcam_status_label = QLabel("● Câmera Virtual: Parada")
         self._fps_label = QLabel("FPS: --")
         self._preview = PreviewWidget()
         self._controls_panel = ControlsPanel(
@@ -65,12 +73,14 @@ class MainWindow(QMainWindow):
 
         self._build_layout()
         self._populate_static_selectors()
+        self._update_virtual_cam_ui(active=False)
         self._connect_signals()
         self._refresh_cameras()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Stop the background capture thread cleanly before exiting."""
+        """Stop the background worker and release virtual camera before exiting."""
         self._worker.stop_capture()
+        self._virtual_cam.stop()
         super().closeEvent(event)
 
     def _build_layout(self) -> None:
@@ -79,12 +89,15 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(QLabel("Câmera:"))
         top_bar.addWidget(self._camera_combo)
         top_bar.addWidget(self._refresh_button)
-        top_bar.addSpacing(12)
+        top_bar.addSpacing(10)
         top_bar.addWidget(QLabel("Captura:"))
         top_bar.addWidget(self._resolution_combo)
-        top_bar.addSpacing(12)
+        top_bar.addSpacing(10)
         top_bar.addWidget(QLabel("FPS:"))
         top_bar.addWidget(self._fps_combo)
+        top_bar.addSpacing(16)
+        top_bar.addWidget(self._vcam_button)
+        top_bar.addWidget(self._vcam_status_label)
         top_bar.addStretch()
         top_bar.addWidget(self._fps_label)
 
@@ -116,11 +129,12 @@ class MainWindow(QMainWindow):
             self._is_populating_controls = False
 
     def _connect_signals(self) -> None:
-        """Wire camera controls, filter/crop panel, and background capture signals."""
+        """Wire camera controls, virtual camera toggle, filter/crop panel, and worker signals."""
         self._camera_combo.currentIndexChanged.connect(self._restart_stream)
         self._resolution_combo.currentIndexChanged.connect(self._restart_stream)
         self._fps_combo.currentIndexChanged.connect(self._restart_stream)
         self._refresh_button.clicked.connect(self._refresh_cameras)
+        self._vcam_button.clicked.connect(self._toggle_virtual_camera)
 
         self._controls_panel.filter_toggled.connect(self._pipeline.set_filter_enabled)
         self._controls_panel.parameter_changed.connect(
@@ -134,6 +148,60 @@ class MainWindow(QMainWindow):
         self._worker.frame_ready.connect(self._on_frame_ready)
         self._worker.metrics_updated.connect(self._on_metrics_updated)
         self._worker.error_occurred.connect(self._on_capture_error)
+        self._worker.virtual_cam_error.connect(self._on_virtual_cam_error)
+
+    def _toggle_virtual_camera(self) -> None:
+        """Start or stop the pyvirtualcam output stream."""
+        if self._virtual_cam.is_active:
+            self._virtual_cam.stop()
+            self._update_virtual_cam_ui(active=False)
+            self.statusBar().showMessage("Câmera virtual parada.")
+            return
+
+        out_w, out_h = self._cropper.get_output_size()
+        target_fps = int(self._fps_combo.currentData() or 30)
+        config = VirtualCameraConfig(width=out_w, height=out_h, fps=target_fps)
+
+        try:
+            device_name = self._virtual_cam.start(config)
+        except VirtualCamDriverError as exc:
+            self._update_virtual_cam_ui(active=False, error_state=True)
+            self.statusBar().showMessage("Erro ao iniciar câmera virtual.")
+            QMessageBox.warning(self, "Câmera Virtual Indisponível", str(exc))
+            return
+
+        self._update_virtual_cam_ui(active=True, device_name=device_name)
+        self.statusBar().showMessage(
+            f"Câmera virtual ativa em '{device_name}' ({out_w}x{out_h} @ {target_fps} fps)."
+        )
+
+    def _update_virtual_cam_ui(
+        self,
+        active: bool,
+        device_name: str = "",
+        error_state: bool = False,
+    ) -> None:
+        """Synchronize the virtual camera button text and colored status indicator."""
+        if active:
+            self._vcam_button.setText("Parar Câmera Virtual")
+            label = f"● Ativa ({device_name})" if device_name else "● Câmera Virtual: Ativa"
+            self._vcam_status_label.setText(label)
+            self._vcam_status_label.setStyleSheet("color: #16a34a; font-weight: bold;")
+            return
+
+        self._vcam_button.setText("Iniciar Câmera Virtual")
+        if error_state:
+            self._vcam_status_label.setText("● Driver indisponível")
+            self._vcam_status_label.setStyleSheet("color: #dc2626; font-weight: bold;")
+        else:
+            self._vcam_status_label.setText("● Câmera Virtual: Parada")
+            self._vcam_status_label.setStyleSheet("color: #6b7280;")
+
+    def _on_virtual_cam_error(self, message: str) -> None:
+        """Handle runtime virtual camera failures raised from the worker thread."""
+        self._update_virtual_cam_ui(active=False, error_state=True)
+        self.statusBar().showMessage(f"Erro câmera virtual: {message}")
+        QMessageBox.warning(self, "Erro na Câmera Virtual", message)
 
     def _on_crop_config_changed(self, config: CropConfig) -> None:
         """Update the thread-safe cropper configuration."""
