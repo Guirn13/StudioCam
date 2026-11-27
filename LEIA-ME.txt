@@ -1,0 +1,17 @@
+WebcamPro - Guia Rápido
+=======================
+
+Obrigado por instalar o WebcamPro!
+
+Como usar:
+1. Abra o WebcamPro pelo atalho na Área de Trabalho ou Menu Iniciar.
+2. Selecione sua webcam, resolução e FPS na barra superior.
+3. Ajuste os filtros (brilho, cor, CLAHE, nitidez, redução de ruído) e o recorte (16:9, 1:1, 9:16, etc.) no painel lateral.
+4. Escolha ou crie seus próprios presets (Reunião, Live, Pouca luz).
+
+IMPORTANTE — Câmera Virtual (Zoom, Meet, Discord, Streamlabs):
+Para enviar a imagem tratada do WebcamPro para outros programas,
+é necessário ter o OBS Studio instalado (https://obsproject.com)
+e clicar em "Iniciar Câmera Virtual" no OBS pelo menos uma vez
+para registrar o driver "OBS Virtual Camera" no Windows.
+Depois disso, você não precisa manter o OBS aberto.
