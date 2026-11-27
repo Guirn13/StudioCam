@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.capture import CameraCapture, CameraConfig
+from core.crop import CropConfig, FrameCropper
 from core.pipeline import FilterPipeline, FilterTiming
 from ui.capture_worker import CaptureWorker
 from ui.controls_panel import ControlsPanel
@@ -29,17 +30,23 @@ FPS_OPTIONS: tuple[int, ...] = (15, 30, 60)
 
 
 class MainWindow(QMainWindow):
-    """Top-level window hosting camera controls, filter panel, and live preview."""
+    """Top-level window hosting camera controls, filter/crop panel, and live preview."""
 
     def __init__(
         self,
         capture: CameraCapture,
         pipeline: FilterPipeline,
+        cropper: FrameCropper,
     ) -> None:
         super().__init__()
         self._capture = capture
         self._pipeline = pipeline
-        self._worker = CaptureWorker(capture=self._capture, pipeline=self._pipeline)
+        self._cropper = cropper
+        self._worker = CaptureWorker(
+            capture=self._capture,
+            pipeline=self._pipeline,
+            cropper=self._cropper,
+        )
         self._is_populating_controls = False
 
         self.setWindowTitle("WebcamPro")
@@ -51,7 +58,10 @@ class MainWindow(QMainWindow):
         self._refresh_button = QPushButton("Atualizar")
         self._fps_label = QLabel("FPS: --")
         self._preview = PreviewWidget()
-        self._controls_panel = ControlsPanel(filters=self._pipeline.filters)
+        self._controls_panel = ControlsPanel(
+            filters=self._pipeline.filters,
+            initial_crop=self._cropper.config,
+        )
 
         self._build_layout()
         self._populate_static_selectors()
@@ -64,13 +74,13 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _build_layout(self) -> None:
-        """Assemble the top control bar, central preview, and right filter panel."""
+        """Assemble the top control bar, central preview, and right controls panel."""
         top_bar = QHBoxLayout()
         top_bar.addWidget(QLabel("Câmera:"))
         top_bar.addWidget(self._camera_combo)
         top_bar.addWidget(self._refresh_button)
         top_bar.addSpacing(12)
-        top_bar.addWidget(QLabel("Resolução:"))
+        top_bar.addWidget(QLabel("Captura:"))
         top_bar.addWidget(self._resolution_combo)
         top_bar.addSpacing(12)
         top_bar.addWidget(QLabel("FPS:"))
@@ -92,7 +102,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Pronto")
 
     def _populate_static_selectors(self) -> None:
-        """Populate resolution and FPS dropdowns with default 720p @ 30 fps."""
+        """Populate capture resolution and FPS dropdowns with default 720p @ 30 fps."""
         self._is_populating_controls = True
         try:
             for label, size in RESOLUTIONS:
@@ -106,7 +116,7 @@ class MainWindow(QMainWindow):
             self._is_populating_controls = False
 
     def _connect_signals(self) -> None:
-        """Wire camera controls, filter panel, and background capture signals."""
+        """Wire camera controls, filter/crop panel, and background capture signals."""
         self._camera_combo.currentIndexChanged.connect(self._restart_stream)
         self._resolution_combo.currentIndexChanged.connect(self._restart_stream)
         self._fps_combo.currentIndexChanged.connect(self._restart_stream)
@@ -119,10 +129,15 @@ class MainWindow(QMainWindow):
         self._controls_panel.compare_pressed_changed.connect(
             self._pipeline.set_bypass
         )
+        self._controls_panel.crop_config_changed.connect(self._on_crop_config_changed)
 
         self._worker.frame_ready.connect(self._on_frame_ready)
         self._worker.metrics_updated.connect(self._on_metrics_updated)
         self._worker.error_occurred.connect(self._on_capture_error)
+
+    def _on_crop_config_changed(self, config: CropConfig) -> None:
+        """Update the thread-safe cropper configuration."""
+        self._cropper.set_config(config)
 
     def _refresh_cameras(self) -> None:
         """Detect available cameras and start streaming from the first one."""
@@ -185,8 +200,9 @@ class MainWindow(QMainWindow):
         self._controls_panel.update_timings(timings, total_ms)
         if fps > 0 and self._capture.config is not None:
             cfg = self._capture.config
+            out_w, out_h = self._cropper.get_output_size()
             self.statusBar().showMessage(
-                f"Câmera {cfg.device_index} ativa — {cfg.width}x{cfg.height} @ {fps:.1f} fps | Pipeline: {total_ms:.1f} ms"
+                f"Câmera {cfg.device_index} ({cfg.width}x{cfg.height}) → Saída {out_w}x{out_h} @ {fps:.1f} fps | Filtros: {total_ms:.1f} ms"
             )
 
     def _on_capture_error(self, message: str) -> None:

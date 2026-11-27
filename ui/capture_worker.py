@@ -9,15 +9,16 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from core.capture import CameraCapture, CameraConfig
+from core.crop import FrameCropper
 from core.exceptions import WebcamProError
-from core.pipeline import FilterPipeline, FilterTiming
+from core.pipeline import FilterPipeline, FilterTiming, convert_bgr_to_rgb
 
 FPS_SAMPLE_INTERVAL_SEC = 0.5
 MAX_CONSECUTIVE_READ_ERRORS = 15
 
 
 class CaptureWorker(QThread):
-    """Background Qt thread that reads camera frames, runs filters, and emits RGB arrays."""
+    """Background Qt thread that reads frames, runs filters + crop, and emits RGB arrays."""
 
     frame_ready = Signal(np.ndarray)
     metrics_updated = Signal(float, object, float)
@@ -27,10 +28,12 @@ class CaptureWorker(QThread):
         self,
         capture: CameraCapture,
         pipeline: FilterPipeline,
+        cropper: FrameCropper,
     ) -> None:
         super().__init__()
         self._capture = capture
         self._pipeline = pipeline
+        self._cropper = cropper
         self._config = CameraConfig()
         self._running = False
         self._state_lock = threading.Lock()
@@ -71,7 +74,7 @@ class CaptureWorker(QThread):
             self.metrics_updated.emit(0.0, (), 0.0)
 
     def _capture_loop(self) -> None:
-        """Read BGR frames, apply pipeline, and emit when UI is ready."""
+        """Read BGR frames, run filter pipeline + crop, convert BGR -> RGB once, and emit."""
         frame_count = 0
         consecutive_errors = 0
         last_metrics_time = time.perf_counter()
@@ -93,10 +96,14 @@ class CaptureWorker(QThread):
                 # Skip processing stale frames when UI has not rendered the previous one.
                 continue
 
-            result = self._pipeline.process(frame_bgr)
+            result = self._pipeline.process_bgr(frame_bgr)
+            cropped_bgr = self._cropper.apply(result.frame_bgr)
+            # Single BGR -> RGB conversion at the end of all OpenCV processing.
+            frame_rgb = convert_bgr_to_rgb(cropped_bgr)
+
             latest_timings = result.timings
             latest_total_ms = result.total_ms
-            self.frame_ready.emit(result.frame_rgb)
+            self.frame_ready.emit(frame_rgb)
 
             frame_count += 1
             frame_count, last_metrics_time = self._maybe_emit_metrics(

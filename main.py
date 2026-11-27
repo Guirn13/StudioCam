@@ -7,6 +7,7 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from core.capture import CameraCapture
+from core.crop import FrameCropper
 from core.pipeline import FilterPipeline
 from ui.main_window import MainWindow
 
@@ -16,7 +17,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     capture = CameraCapture()
     pipeline = FilterPipeline.create_default()
-    window = MainWindow(capture=capture, pipeline=pipeline)
+    cropper = FrameCropper()
+    window = MainWindow(capture=capture, pipeline=pipeline, cropper=cropper)
     window.show()
     return app.exec()
 

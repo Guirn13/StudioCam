@@ -32,11 +32,16 @@ class FilterTiming:
 
 @dataclass(frozen=True)
 class PipelineResult:
-    """Output RGB frame together with per-filter timing measurements."""
+    """Output BGR frame together with per-filter timing measurements."""
 
-    frame_rgb: np.ndarray
+    frame_bgr: np.ndarray
     timings: tuple[FilterTiming, ...]
     total_ms: float
+
+
+def convert_bgr_to_rgb(frame_bgr: np.ndarray) -> np.ndarray:
+    """Convert a BGR frame to RGB once at the end of core processing."""
+    return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
 
 class FilterPipeline:
@@ -83,8 +88,8 @@ class FilterPipeline:
         with self._lock:
             self._get_filter(filter_name).set_parameter(key, value)
 
-    def process(self, frame_bgr: np.ndarray) -> PipelineResult:
-        """Run enabled filters in BGR and convert BGR -> RGB once at the end."""
+    def process_bgr(self, frame_bgr: np.ndarray) -> PipelineResult:
+        """Run enabled filters in BGR space and return the processed BGR frame with timings."""
         with self._lock:
             bypass = self._bypass
 
@@ -93,8 +98,7 @@ class FilterPipeline:
                 FilterTiming(f.name, f.display_name, False, 0.0)
                 for f in self._filters
             )
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            return PipelineResult(frame_rgb=frame_rgb, timings=timings, total_ms=0.0)
+            return PipelineResult(frame_bgr=frame_bgr, timings=timings, total_ms=0.0)
 
         current = frame_bgr
         stage_timings: list[FilterTiming] = []
@@ -105,10 +109,8 @@ class FilterPipeline:
             stage_timings.append(timing)
             total_ms += timing.elapsed_ms
 
-        # Convert BGR -> RGB once after all OpenCV filters finish.
-        frame_rgb = cv2.cvtColor(current, cv2.COLOR_BGR2RGB)
         return PipelineResult(
-            frame_rgb=frame_rgb,
+            frame_bgr=current,
             timings=tuple(stage_timings),
             total_ms=total_ms,
         )
