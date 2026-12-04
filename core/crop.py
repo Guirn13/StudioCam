@@ -1,5 +1,3 @@
-"""Aspect-ratio cropping, zoom/pan framing, and high-quality output resizing."""
-
 from __future__ import annotations
 
 import threading
@@ -8,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
+
+from core.math_utils import clamp, make_even
 
 if TYPE_CHECKING:
     from core.face_tracker import FaceTracker
@@ -24,14 +24,20 @@ OUTPUT_QUALITY_BASES: dict[str, int] = {
     "1080p": 1080,
 }
 
+TRACKING_MIN_WIDESCREEN_ZOOM = 1.3
+TRACKING_DEFAULT_WIDESCREEN_ZOOM = 1.4
+MIN_CUSTOM_SIZE = 160
+MAX_CUSTOM_WIDTH = 3840
+MAX_CUSTOM_HEIGHT = 2160
+DEFAULT_CUSTOM_WIDTH = 1280
+DEFAULT_CUSTOM_HEIGHT = 720
+
 
 @dataclass(frozen=True)
 class CropConfig:
-    """Immutable framing and output resolution configuration."""
-
     aspect_mode: str = "16:9"
-    custom_width_ratio: float = 16.0
-    custom_height_ratio: float = 9.0
+    custom_width: int = DEFAULT_CUSTOM_WIDTH
+    custom_height: int = DEFAULT_CUSTOM_HEIGHT
     zoom: float = 1.0
     offset_x: float = 0.0
     offset_y: float = 0.0
@@ -40,11 +46,10 @@ class CropConfig:
     face_tracking_smoothing: float = 0.85
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize crop configuration for preset storage."""
         return {
             "aspect_mode": self.aspect_mode,
-            "custom_width_ratio": self.custom_width_ratio,
-            "custom_height_ratio": self.custom_height_ratio,
+            "custom_width": self.custom_width,
+            "custom_height": self.custom_height,
             "zoom": self.zoom,
             "offset_x": self.offset_x,
             "offset_y": self.offset_y,
@@ -55,7 +60,6 @@ class CropConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CropConfig:
-        """Restore a validated CropConfig from a dictionary."""
         aspect_mode = str(data.get("aspect_mode", "16:9"))
         if aspect_mode not in ASPECT_PRESETS and aspect_mode != "custom":
             aspect_mode = "16:9"
@@ -64,16 +68,23 @@ class CropConfig:
         if output_quality not in OUTPUT_QUALITY_BASES:
             output_quality = "720p"
 
+        custom_width = make_even(
+            int(clamp(float(data.get("custom_width", DEFAULT_CUSTOM_WIDTH)), MIN_CUSTOM_SIZE, MAX_CUSTOM_WIDTH))
+        )
+        custom_height = make_even(
+            int(clamp(float(data.get("custom_height", DEFAULT_CUSTOM_HEIGHT)), MIN_CUSTOM_SIZE, MAX_CUSTOM_HEIGHT))
+        )
+
         return cls(
             aspect_mode=aspect_mode,
-            custom_width_ratio=_clamp(float(data.get("custom_width_ratio", 16.0)), 1.0, 32.0),
-            custom_height_ratio=_clamp(float(data.get("custom_height_ratio", 9.0)), 1.0, 32.0),
-            zoom=_clamp(float(data.get("zoom", 1.0)), 1.0, 3.0),
-            offset_x=_clamp(float(data.get("offset_x", 0.0)), -1.0, 1.0),
-            offset_y=_clamp(float(data.get("offset_y", 0.0)), -1.0, 1.0),
+            custom_width=custom_width,
+            custom_height=custom_height,
+            zoom=clamp(float(data.get("zoom", 1.0)), 1.0, 3.0),
+            offset_x=clamp(float(data.get("offset_x", 0.0)), -1.0, 1.0),
+            offset_y=clamp(float(data.get("offset_y", 0.0)), -1.0, 1.0),
             output_quality=output_quality,
             face_tracking_enabled=bool(data.get("face_tracking_enabled", False)),
-            face_tracking_smoothing=_clamp(
+            face_tracking_smoothing=clamp(
                 float(data.get("face_tracking_smoothing", 0.85)), 0.0, 0.95
             ),
         )
@@ -81,45 +92,47 @@ class CropConfig:
 
 @dataclass(frozen=True)
 class CropRect:
-    """Pixel-space crop rectangle inside the source frame."""
-
     x: int
     y: int
     width: int
     height: int
 
 
-def _clamp(value: float, min_value: float, max_value: float) -> float:
-    return max(min_value, min(max_value, float(value)))
-
-
-def _make_even(value: int) -> int:
-    """Ensure even pixel dimensions for virtual cameras and video encoders."""
-    return max(2, value - (value % 2))
-
-
 def resolve_aspect_ratio(config: CropConfig) -> float:
-    """Return the target width/height aspect ratio for a CropConfig."""
     if config.aspect_mode in ASPECT_PRESETS:
         w_ratio, h_ratio = ASPECT_PRESETS[config.aspect_mode]
         return w_ratio / h_ratio
-    safe_w = max(1.0, config.custom_width_ratio)
-    safe_h = max(1.0, config.custom_height_ratio)
+    safe_w = max(float(MIN_CUSTOM_SIZE), float(config.custom_width))
+    safe_h = max(float(MIN_CUSTOM_SIZE), float(config.custom_height))
     return safe_w / safe_h
 
 
 def compute_output_size(config: CropConfig) -> tuple[int, int]:
-    """Compute even (width, height) output dimensions for the chosen aspect and quality."""
+    if config.aspect_mode == "custom":
+        width = make_even(int(clamp(config.custom_width, MIN_CUSTOM_SIZE, MAX_CUSTOM_WIDTH)))
+        height = make_even(int(clamp(config.custom_height, MIN_CUSTOM_SIZE, MAX_CUSTOM_HEIGHT)))
+        return width, height
+
     base = OUTPUT_QUALITY_BASES.get(config.output_quality, 720)
     ratio = resolve_aspect_ratio(config)
 
     if ratio >= 1.0:
-        height = _make_even(base)
-        width = _make_even(int(round(base * ratio)))
+        height = make_even(base)
+        width = make_even(int(round(base * ratio)))
     else:
-        width = _make_even(base)
-        height = _make_even(int(round(base / ratio)))
+        width = make_even(base)
+        height = make_even(int(round(base / ratio)))
     return width, height
+
+
+def ensure_tracking_headroom(config: CropConfig) -> CropConfig:
+    if (
+        config.face_tracking_enabled
+        and config.aspect_mode == "16:9"
+        and config.zoom < TRACKING_MIN_WIDESCREEN_ZOOM
+    ):
+        return replace(config, zoom=TRACKING_DEFAULT_WIDESCREEN_ZOOM)
+    return config
 
 
 def compute_crop_rect(
@@ -127,7 +140,6 @@ def compute_crop_rect(
     frame_height: int,
     config: CropConfig,
 ) -> CropRect:
-    """Calculate the clamped pixel crop rectangle for the given source dimensions."""
     target_ratio = resolve_aspect_ratio(config)
     source_ratio = frame_width / frame_height
 
@@ -138,15 +150,15 @@ def compute_crop_rect(
         base_width = float(frame_width)
         base_height = base_width / target_ratio
 
-    zoom = _clamp(config.zoom, 1.0, 3.0)
+    zoom = clamp(config.zoom, 1.0, 3.0)
     crop_w = max(2, min(frame_width, int(round(base_width / zoom))))
     crop_h = max(2, min(frame_height, int(round(base_height / zoom))))
 
     max_x = frame_width - crop_w
     max_y = frame_height - crop_h
 
-    norm_x = (_clamp(config.offset_x, -1.0, 1.0) + 1.0) * 0.5
-    norm_y = (_clamp(config.offset_y, -1.0, 1.0) + 1.0) * 0.5
+    norm_x = (clamp(config.offset_x, -1.0, 1.0) + 1.0) * 0.5
+    norm_y = (clamp(config.offset_y, -1.0, 1.0) + 1.0) * 0.5
 
     x = int(round(max_x * norm_x))
     y = int(round(max_y * norm_y))
@@ -154,8 +166,6 @@ def compute_crop_rect(
 
 
 class FrameCropper:
-    """Thread-safe cropper and high-quality resizer operating on BGR frames."""
-
     def __init__(
         self,
         config: CropConfig | None = None,
@@ -167,12 +177,10 @@ class FrameCropper:
 
     @property
     def config(self) -> CropConfig:
-        """Return the active immutable CropConfig."""
         with self._lock:
             return self._config
 
     def set_config(self, config: CropConfig) -> None:
-        """Thread-safely replace the active CropConfig."""
         with self._lock:
             tracking_toggled_off = (
                 self._config.face_tracking_enabled and not config.face_tracking_enabled
@@ -182,16 +190,13 @@ class FrameCropper:
             self._face_tracker.reset()
 
     def get_output_size(self) -> tuple[int, int]:
-        """Return the current output (width, height) in pixels."""
         return compute_output_size(self.config)
 
     def close(self) -> None:
-        """Release optional face tracking resources."""
         if self._face_tracker is not None:
             self._face_tracker.close()
 
     def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """Crop the BGR frame according to active settings and resize to output resolution."""
         config = self.config
         frame_h, frame_w = frame_bgr.shape[:2]
         rect = compute_crop_rect(frame_w, frame_h, config)
@@ -206,12 +211,10 @@ class FrameCropper:
             effective_config = replace(config, offset_x=offset_x, offset_y=offset_y)
             rect = compute_crop_rect(frame_w, frame_h, effective_config)
 
-        # Slicing creates a zero-copy NumPy view before resizing.
         cropped = frame_bgr[rect.y : rect.y + rect.height, rect.x : rect.x + rect.width]
         out_w, out_h = compute_output_size(config)
 
         if cropped.shape[1] == out_w and cropped.shape[0] == out_h:
             return cropped
 
-        # INTER_LANCZOS4 preserves fine facial and text details when scaling webcam frames.
         return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)

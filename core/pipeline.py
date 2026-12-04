@@ -1,15 +1,15 @@
-"""Ordered filter processing pipeline with per-stage timing."""
-
 from __future__ import annotations
 
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
+from core.ai_upscaler import DEFAULT_AI_MODEL_FILENAME, AiEnhanceFilter
 from core.filters import (
     BrightnessContrastFilter,
     ClaheFilter,
@@ -23,8 +23,6 @@ from core.filters import (
 
 @dataclass(frozen=True)
 class FilterTiming:
-    """Measured execution time for a single pipeline stage."""
-
     name: str
     display_name: str
     enabled: bool
@@ -33,21 +31,24 @@ class FilterTiming:
 
 @dataclass(frozen=True)
 class PipelineResult:
-    """Output BGR frame together with per-filter timing measurements."""
-
     frame_bgr: np.ndarray
     timings: tuple[FilterTiming, ...]
     total_ms: float
 
 
+@dataclass(frozen=True)
+class FrameMetrics:
+    fps: float
+    timings: tuple[FilterTiming, ...]
+    total_ms: float
+    background_ms: float
+
+
 def convert_bgr_to_rgb(frame_bgr: np.ndarray) -> np.ndarray:
-    """Convert a BGR frame to RGB once at the end of core processing."""
     return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
 
 class FilterPipeline:
-    """Executes filters in fixed order: denoise -> exposure/color -> sharpen."""
-
     def __init__(self, filters: list[Filter]) -> None:
         self._filters: list[Filter] = list(filters)
         self._filters_by_name: dict[str, Filter] = {f.name: f for f in self._filters}
@@ -55,12 +56,12 @@ class FilterPipeline:
         self._bypass = False
 
     @classmethod
-    def create_default(cls) -> FilterPipeline:
-        """Build the standard WebcamPro pipeline in fixed processing order."""
-        # Fixed order: denoise -> exposure/color -> sharpen.
+    def create_default(cls, models_dir: Path | None = None) -> FilterPipeline:
+        resolved_models = models_dir if models_dir is not None else Path("models")
         return cls(
             [
                 DenoiseFilter(),
+                AiEnhanceFilter(model_path=resolved_models / DEFAULT_AI_MODEL_FILENAME),
                 BrightnessContrastFilter(),
                 WhiteBalanceFilter(),
                 SaturationFilter(),
@@ -69,40 +70,38 @@ class FilterPipeline:
             ]
         )
 
+    def close(self) -> None:
+        with self._lock:
+            for flt in self._filters:
+                flt.close()
+
     @property
     def filters(self) -> tuple[Filter, ...]:
-        """Return the ordered filters registered in this pipeline."""
         return tuple(self._filters)
 
     def set_bypass(self, bypass: bool) -> None:
-        """Enable or disable full pipeline bypass (for before/after comparison)."""
         with self._lock:
             self._bypass = bypass
 
     def set_filter_enabled(self, filter_name: str, enabled: bool) -> None:
-        """Thread-safely toggle a filter on or off."""
         with self._lock:
             self._get_filter(filter_name).enabled = enabled
 
     def set_filter_parameter(self, filter_name: str, key: str, value: float) -> None:
-        """Thread-safely update a numeric parameter on a filter."""
         with self._lock:
             self._get_filter(filter_name).set_parameter(key, value)
 
     def to_dict(self) -> dict[str, dict[str, Any]]:
-        """Serialize all registered filters in a thread-safe snapshot."""
         with self._lock:
             return {flt.name: flt.to_dict() for flt in self._filters}
 
     def apply_dict(self, filters_data: dict[str, dict[str, Any]]) -> None:
-        """Restore filter states from a preset dictionary (missing filters reset to defaults)."""
         with self._lock:
             for flt in self._filters:
                 raw = filters_data.get(flt.name, {})
                 flt.from_dict(raw if isinstance(raw, dict) else {})
 
     def process_bgr(self, frame_bgr: np.ndarray) -> PipelineResult:
-        """Run enabled filters in BGR space and return the processed BGR frame with timings."""
         with self._lock:
             bypass = self._bypass
 
@@ -133,7 +132,6 @@ class FilterPipeline:
         flt: Filter,
         frame_bgr: np.ndarray,
     ) -> tuple[np.ndarray, FilterTiming]:
-        """Execute a single filter stage under lock and record its duration."""
         with self._lock:
             if not flt.enabled:
                 return frame_bgr, FilterTiming(flt.name, flt.display_name, False, 0.0)
